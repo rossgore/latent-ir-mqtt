@@ -1,0 +1,36 @@
+# Four unmodified Mosquitto 2.0.22 brokers and one test harness.
+# The brokers use the stock image, pinned by digest, with a read-only config.
+# The network is internal. Nothing is published to the host.
+#
+#   docker compose build
+#   docker compose up --abort-on-container-exit --exit-code-from harness
+#   docker compose down
+#
+# The report is written to ./out/acceptance_report.json.
+
+x-broker: &broker
+  image: eclipse-mosquitto:2.0.22@sha256:81a6193ae693942a3231cd3ac52875b02b7e3a19da671b2fb4b55cc874c5b279
+  volumes:
+    - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+  networks: [mqtt]
+  restart: "no"
+
+services:
+  broker1: *broker
+  broker2: *broker
+  broker3: *broker
+  broker4: *broker
+
+  harness:
+    build: .
+    environment:
+      MQTT_BROKERS: broker1:1883,broker2:1883,broker3:1883,broker4:1883
+    volumes:
+      - ./out:/out
+    networks: [mqtt]
+    depends_on: [broker1, broker2, broker3, broker4]
+    command: ["--suite", "all"]
+
+networks:
+  mqtt:
+    internal: true

@@ -1,0 +1,506 @@
+"""Acceptance suite for the MQTT session-takeover backend.
+
+Run from the repository root. With MQTT_BROKERS set, the suite uses those
+brokers, as in Docker Compose. Otherwise it starts its own unmodified
+Mosquitto 2.0.22 brokers from MOSQUITTO, or `mosquitto` on PATH. Exit
+status is nonzero on any failure.
+
+  --suite core   standalone fixtures, count capture, publication gate
+  --suite life   Game of Life, one and two generations, every 3x3 board
+  --suite all    both
+
+Inputs are split across brokers. Each broker gets one process. Each
+execution uses its own topic and client ID prefix, so executions on one
+broker do not share sessions.
+"""
+import argparse
+import hashlib
+from itertools import count, product
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import time
+
+from broker import brokers, external_addresses
+from examples.control_flow_conformance import BRANCH, CASES, LOOP
+from latent_ir import (BinOp, Branch, Const, Eq, Load, Loop, Or, Program, Region, Store,
+                       execute)
+from latent_ir.life import generation_program, rule_table
+from mqtt_lowering import (MAX_JOINT, MAX_SLOTS, SCOPE, UnsupportedProgram, public_plan,
+                           slots)
+from mqtt_wire import Client
+from parties import EQUIVALENT, lowered_slots, run
+from witnesses import (COUNT_CAPTURE, FIXTURE_OWNERSHIP, GATE_OWNERSHIP, LIFE_DOMAINS_BRANCH,
+                       LIFE_DOMAINS_PADDED, LIFE_ONE_BRANCH, LIFE_ONE_PADDED, LIFE_OWNERSHIP,
+                       LIFE_PATTERNS, LIFE_PUBLIC, LIFE_TWO, PUBLICATION_GATE, life_boards)
+
+ROOT = Path(__file__).resolve().parent
+NAMES = count()
+
+# The rule entry for a live center with two live neighbors in the middle row.
+# It keeps the center of a horizontal blinker alive. The mutation sets it to 0.
+FLIPPED_KEY = 0b000111000
+
+
+def flipped_rule():
+    rule = bytearray(rule_table())
+    rule[FLIPPED_KEY] ^= 1
+    return bytes(rule)
+
+
+LIFE_FLIP_PADDED = generation_program(flipped_rule(), 'padded')
+LIFE_FLIP_BRANCH = generation_program(flipped_rule(), 'branch')
+
+# Programs are named so worker processes rebuild them instead of receiving copies.
+WITNESSES = {
+    'branch-fixture': (BRANCH, FIXTURE_OWNERSHIP, None, None),
+    'loop-fixture': (LOOP, FIXTURE_OWNERSHIP, None, None),
+    'count-capture': (COUNT_CAPTURE, FIXTURE_OWNERSHIP, None, None),
+    'publication-gate': (PUBLICATION_GATE, GATE_OWNERSHIP, None, None),
+    'life-one-generation-padded': (LIFE_ONE_PADDED, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED, None),
+    'life-one-generation-branch': (LIFE_ONE_BRANCH, LIFE_OWNERSHIP, LIFE_DOMAINS_BRANCH, None),
+    'life-two-generations': (LIFE_TWO, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED, None),
+    'life-rule-flip-padded': (LIFE_ONE_PADDED, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED,
+                              LIFE_FLIP_PADDED),
+    'life-rule-flip-branch': (LIFE_ONE_BRANCH, LIFE_OWNERSHIP, LIFE_DOMAINS_BRANCH,
+                              LIFE_FLIP_BRANCH),
+}
+
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit('FAIL: ' + message)
+
+
+def prefix():
+    return f'p{os.getpid()}r{next(NAMES)}'
+
+
+def visible(program, ownership):
+    """Regions the observer reports: everything but inputs and constants."""
+    return {r.name for r in program.regions if r.name not in ownership and r.role != 'const'}
+
+
+def reference(program, inputs, ownership):
+    status, memory = execute(program, inputs)
+    shown = visible(program, ownership)
+    return status, {k: v for k, v in memory.items() if k in shown}
+
+
+def life_inputs(board):
+    return dict(board=board, **LIFE_PUBLIC)
+
+
+def shifted(program, board):
+    """The board the `worker-cell-shift` fault effectively reports.
+
+    The worker reads byte (i + 1) mod size of its own region in place of
+    byte i. The plan never reads the padded board's tenth byte, which is
+    fixed at 0, so the padding stays 0 and cell 8 takes it. The branch
+    board has no padding and wraps to cell 0.
+    """
+    size, cells = program.region('board').size, len(board)
+    data = (board + bytes(size))[:size]
+    return bytes(data[(i + 1) % size] for i in range(cells)) + data[cells:]
+
+
+# ---------------------------------------------------------------- probes
+
+def probe(address, repetitions):
+    """Re-verify each bound inventory entry in isolation before any witness runs."""
+    def seen(p):
+        reader = Client(address, p + '/r')
+        reader.subscribe(p + '/w')
+        n = len(reader.ping())
+        reader.disconnect()
+        return n
+
+    def takeover(old_clean, new_clean, same):
+        p = prefix()
+        held = Client(address, p + '/held', will=(p + '/w', b'1', True), clean=old_clean)
+        Client(address, p + ('/held' if same else '/other'), clean=new_clean).disconnect()
+        result = seen(p)
+        try:
+            held.disconnect()   # discards a will that was not used
+        except OSError:
+            pass
+        return result
+
+    def release():
+        p = prefix()
+        Client(address, p + '/held', will=(p + '/w', b'1', True), clean=True).disconnect()
+        return seen(p)
+
+    cases = {
+        'MQTT-WILL-ON-CLEAN-TAKEOVER': (
+            (lambda: takeover(True, True, True), 1),
+            (lambda: takeover(True, True, False), 0)),
+        'MQTT-WILL-DISCARD-ON-PERSISTENT-TAKEOVER': (
+            (lambda: takeover(False, False, True), 0),
+            (lambda: takeover(False, True, True), 1)),
+        'MQTT-CLEAN-DISCONNECT-DISCARDS-WILL': ((release, 0),),
+    }
+    started = time.perf_counter()
+    result, bad = {}, {}
+    for name, rows in cases.items():
+        bad[name] = sum(action() != want for _ in range(repetitions) for action, want in rows)
+        result[name] = repetitions * len(rows)
+    return result, bad, time.perf_counter() - started
+
+
+# ---------------------------------------------------------- differential
+
+def _chunk(task):
+    """Run one share of the inputs on one broker. Runs in a worker process."""
+    address, witness, mutation, inputs_list, expected = task
+    program, ownership, domains, lowered = WITNESSES[witness]
+    started = time.perf_counter()
+    if ownership is LIFE_OWNERSHIP:     # lowered once per process, then cached
+        lowered_slots(lowered or program, ownership, {}, public=LIFE_PUBLIC, domains=domains)
+    lowering = time.perf_counter() - started
+    shapes, wrong, differs, entries = set(), [], 0, 0
+    for inputs, want in zip(inputs_list, expected):
+        status, memory, trace = run(address, prefix(), program, ownership, inputs,
+                                    mutation=mutation, lowered=lowered, domains=domains)
+        got = (status, memory)
+        if got != want:
+            wrong.append(_plain(inputs, got, want))
+        if mutation or lowered is not None:
+            differs += got != reference(program, inputs, ownership)
+        shapes.add(hashlib.sha256(repr(trace).encode()).hexdigest())
+        entries = len(trace)
+    return dict(wrong=wrong[:3], wrong_count=len(wrong), differs=differs, shapes=shapes,
+                entries=entries, runs=len(inputs_list), lowering=lowering,
+                seconds=time.perf_counter() - started)
+
+
+def _plain(inputs, got, want):
+    show = lambda r: (r[0], {k: list(v) for k, v in r[1].items() if k in ('next', 'out',
+                                                                           'published',
+                                                                           'audit')})
+    return dict(inputs={k: list(v) for k, v in inputs.items()}, got=show(got), want=show(want))
+
+
+class Runner:
+    def __init__(self, addresses):
+        self.addresses = addresses
+        self.pool = multiprocessing.get_context('spawn').Pool(len(addresses))
+
+    def close(self):
+        self.pool.close()
+        self.pool.join()
+
+    def differential(self, witness, inputs_list, mutation=None, expected=None):
+        """Run every input across the brokers. Compare with `expected`.
+
+        `expected` defaults to the reference interpreter on the unmutated
+        program. A mutation passes its own prediction of the faulty result.
+        """
+        program, ownership, _, _ = WITNESSES[witness]
+        if expected is None:
+            expected = [reference(program, inputs, ownership) for inputs in inputs_list]
+        n = len(self.addresses)
+        tasks = [(self.addresses[j], witness, mutation, inputs_list[j::n], expected[j::n])
+                 for j in range(n) if inputs_list[j::n]]
+        started = time.perf_counter()
+        parts = self.pool.map(_chunk, tasks)
+        merged = dict(wrong=[w for p in parts for w in p['wrong']],
+                      wrong_count=sum(p['wrong_count'] for p in parts),
+                      differs=sum(p['differs'] for p in parts),
+                      shapes=set().union(*(p['shapes'] for p in parts)),
+                      entries=max(p['entries'] for p in parts),
+                      runs=sum(p['runs'] for p in parts),
+                      lowering_seconds=round(max(p['lowering'] for p in parts), 3),
+                      seconds=round(time.perf_counter() - started, 3))
+        return merged
+
+    def accept(self, witness, inputs_list, label, mutation=None, expected=None):
+        result = self.differential(witness, inputs_list, mutation, expected)
+        if result['wrong']:
+            first = result['wrong'][0]
+            check(False, f"{label}: {first['inputs']} gave {first['got']}, "
+                         f"expected {first['want']} ({result['wrong_count']} mismatches)")
+        check(len(result['shapes']) == 1, f'{label}: the schedule shape changed with the input')
+        return result
+
+    def probes(self, repetitions):
+        tasks = [(a, repetitions) for a in self.addresses]
+        return self.pool.starmap(probe, tasks)
+
+
+def fixture(address, program, ownership):
+    """Run the standalone cases for one program against their literal results."""
+    rows, shapes = [], set()
+    for label, p, inputs, (want_status, want_memory) in CASES:
+        if p is not program:
+            continue
+        status, memory, trace = run(address, prefix(), p, ownership, inputs)
+        shown = visible(p, ownership)
+        want = (want_status, {k: v for k, v in want_memory.items() if k in shown})
+        check((status, memory) == want, f'{label}: got {(status, memory)}, fixture {want}')
+        shapes.add(trace)
+        rows.append(dict(case=label, inputs={k: list(v) for k, v in inputs.items()},
+                         status=status, out=list(memory['out'])))
+    check(len(shapes) == 1, f'{program.name}: fixture schedules differ between inputs')
+    return rows
+
+
+def rejected_programs():
+    w = lambda r, n=1: Region(r, n, role='input')
+    out = lambda n=1: Region('o', n, role='output')
+    store = (Store('o', Const(0), Const(1)),)
+    return (
+        ('condition-spanning-too-many-worker-values',
+         Program((w('a'), w('b'), out()), (),
+                 (Branch(Eq(Load('a', Const(0)), Load('b', Const(0))), store),)),
+         {'a': 'worker', 'b': 'worker'}),
+        ('branch-decided-by-coordinator-alone',
+         Program((w('epoch'), out()), (), (Branch(Load('epoch', Const(0)), store),)),
+         {'epoch': 'coordinator'}),
+        ('loop-count-decided-by-coordinator-alone',
+         Program((w('epoch'), out()), (), (Loop('i', Load('epoch', Const(0)), store),)),
+         {'epoch': 'coordinator'}),
+        ('loop-count-without-a-bound',
+         Program((w('c'), out()), (), (Loop('i', Load('c', Const(0)), store),)),
+         {'c': 'worker'}),
+        ('stored-value-with-too-many-worker-values',
+         Program((w('c'), out()), (), (Store('o', Const(0), Load('c', Const(0))),)),
+         {'c': 'worker'}),
+        ('load-from-a-mutable-region-at-a-worker-index',
+         Program((w('c'), Region('s', 4, role='scratch'), out()), (),
+                 (Store('o', Const(0), Load('s', Load('c', Const(0)))),)),
+         {'c': 'worker'}),
+        ('store-index-from-worker-data',
+         Program((w('c'), out(4)), (), (Store('o', Load('c', Const(0)), Const(1)),)),
+         {'c': 'worker'}),
+        ('layout-would-reveal-coordinator-data',
+         Program((w('epoch'), w('c'), out()), (),
+                 (Branch(BinOp('lt_u', Load('c', Const(0)),
+                               Or(Load('epoch', Const(0)), Const(1))), store),)),
+         {'epoch': 'coordinator', 'c': 'worker'}),
+    )
+
+
+# ------------------------------------------------------------------ suites
+
+def core_suite(runner, report):
+    address = runner.addresses[0]
+
+    # 1. Standalone BRANCH fixture, unchanged, plus every control byte.
+    rows = fixture(address, BRANCH, FIXTURE_OWNERSHIP)
+    r = runner.accept('branch-fixture', [{'control': bytes([v])} for v in range(256)],
+                      'BRANCH fixture')
+    report['branch_fixture'] = dict(cases=rows, trace_entries=r['entries'], slots=len(
+        slots(BRANCH, FIXTURE_OWNERSHIP, {})), control_bytes_checked=256, seconds=r['seconds'])
+    print('PASS: standalone BRANCH fixture, one schedule for every control byte')
+    for row in rows:
+        print(f"  {row['case']}: status={row['status']}, out={row['out']}")
+
+    # 2. Standalone LOOP fixture, unchanged, plus a grid of counts and failure points.
+    rows = fixture(address, LOOP, FIXTURE_OWNERSHIP)
+    grid = [{'control': bytes((c, f))} for c, f in
+            product((0, 1, 2, 3, 4, 5, 6, 128, 255), (0, 1, 2, 3, 4, 5, 128, 255))]
+    r = runner.accept('loop-fixture', grid, 'LOOP fixture')
+    report['loop_fixture'] = dict(cases=rows, trace_entries=r['entries'], slots=len(
+        slots(LOOP, FIXTURE_OWNERSHIP, {})), grid_inputs_checked=len(grid),
+        seconds=r['seconds'])
+    print(f'PASS: standalone LOOP fixture, one schedule for {len(grid)} count and '
+          'failure-point combinations')
+    for row in rows:
+        print(f"  {row['case']}: control={row['inputs']['control']}, "
+              f"status={row['status']}, out={row['out']}")
+
+    # 3. Count captured once, negative counts, every byte value.
+    r = runner.accept('count-capture', [{'control': bytes([v])} for v in range(256)],
+                      'count capture')
+    report['count_capture'] = dict(trace_entries=r['entries'], control_bytes_checked=256,
+                                   slots=len(slots(COUNT_CAPTURE, FIXTURE_OWNERSHIP, {})),
+                                   seconds=r['seconds'])
+    print('PASS: count captured once and negative counts give status 1, all 256 bytes')
+
+    # 4. Publication gate across two parties, repeated for ordering stability.
+    domain = (0, 1, 2, 255)
+    gate_inputs = [{'epoch': bytes([e]), 'completion': bytes([t, d])}
+                   for e, t, d in product(domain, domain, (0, 1, 7))]
+    repeats = 3
+    for _ in range(repeats):
+        r = runner.accept('publication-gate', gate_inputs, 'publication gate')
+    named = {}
+    for label, e, t, d in (('current-done', 1, 1, 1), ('current-unfinished', 1, 1, 0),
+                           ('stale-done', 1, 0, 1), ('current-non-boolean-done', 1, 1, 7)):
+        status, memory, _ = run(address, prefix(), PUBLICATION_GATE, GATE_OWNERSHIP,
+                                {'epoch': bytes([e]), 'completion': bytes([t, d])})
+        named[label] = dict(epoch=e, tag=t, done=d, status=status,
+                            published=memory['published'][0], audit=memory['audit'][0])
+    gate_slots = slots(PUBLICATION_GATE, GATE_OWNERSHIP, {'epoch': b'\x01'})
+    report['publication_gate'] = dict(
+        input_combinations=len(gate_inputs), executions=repeats * len(gate_inputs),
+        trace_entries=r['entries'], slots=len(gate_slots),
+        negative_slots=sum(s.mode == 'negative' for s in gate_slots), named_cases=named)
+    print(f'PASS: publication gate, {len(gate_inputs)} combinations x {repeats}, '
+          'one schedule shape')
+    for label, row in named.items():
+        print(f"  {label}: status={row['status']}, published={row['published']}, "
+              f"audit={row['audit']}")
+
+    # 5. Mutation controls and one equivalence control.
+    mutations = {}
+    for mutation, witness, inputs_list in (
+            ('worker-negative-clean', 'publication-gate', gate_inputs),
+            ('coordinator-negative-clean', 'publication-gate', gate_inputs),
+            ('drop-final-loop-stage', 'loop-fixture', grid)):
+        r = runner.differential(witness, inputs_list, mutation)
+        check(r['wrong_count'], f'mutation {mutation} was not detected')
+        mutations[mutation] = r['wrong_count']
+    for mutation in EQUIVALENT:
+        r = runner.differential('publication-gate', gate_inputs, mutation)
+        check(not r['wrong_count'], f'{mutation} should give the same results')
+    report['mutations'] = mutations
+    report['equivalent_without_negative_slots'] = True
+    print('PASS: mutations detected (' +
+          ', '.join(f'{k}: {v} mismatches' for k, v in mutations.items()) + ')')
+    print('PASS: replacing negative slots with positive prefix slots gives the same results')
+
+
+def life_suite(runner, report):
+    address = runner.addresses[0]
+    boards = life_boards()
+    every = [life_inputs(b) for b in boards]
+    life = report.setdefault('life', {})
+
+    # 6 and 7. One generation, both formulations, every 3x3 board.
+    for witness, program in (('life-one-generation-padded', LIFE_ONE_PADDED),
+                             ('life-one-generation-branch', LIFE_ONE_BRANCH)):
+        r = runner.accept(witness, every, witness)
+        found = lowered_slots(program, LIFE_OWNERSHIP, {}, public=LIFE_PUBLIC,
+                              domains=WITNESSES[witness][2])
+        patterns = {}
+        for name, b in LIFE_PATTERNS.items():
+            status, memory, _ = run(address, prefix(), program, LIFE_OWNERSHIP,
+                                    life_inputs(b), domains=WITNESSES[witness][2])
+            check((status, memory['next']) == (0, reference(program, life_inputs(b),
+                                                              LIFE_OWNERSHIP)[1]['next']),
+                  f'{witness}: pattern {name}')
+            patterns[name] = dict(board=list(b), next=list(memory['next']), status=status)
+        life[witness] = dict(boards_checked=len(every), slots=len(found),
+                             negative_slots=sum(s.mode == 'negative' for s in found),
+                             trace_entries=r['entries'], schedule_shapes=len(r['shapes']),
+                             lowering_seconds=r['lowering_seconds'], seconds=r['seconds'],
+                             patterns=patterns)
+        print(f'PASS: {witness}, all {len(every)} boards, {len(found)} slots, '
+              f'one schedule shape, {r["seconds"]} s')
+        for name, row in patterns.items():
+            print(f"  {name}: {''.join(map(str, row['board']))} -> "
+                  f"{''.join(map(str, row['next']))}")
+
+    # 8. Two generations, every 3x3 board.
+    r = runner.accept('life-two-generations', every, 'life-two-generations')
+    found = lowered_slots(LIFE_TWO, LIFE_OWNERSHIP, {}, public=LIFE_PUBLIC,
+                          domains=LIFE_DOMAINS_PADDED)
+    patterns = {}
+    for name, b in LIFE_PATTERNS.items():
+        status, memory, _ = run(address, prefix(), LIFE_TWO, LIFE_OWNERSHIP, life_inputs(b),
+                                domains=LIFE_DOMAINS_PADDED)
+        want = reference(LIFE_TWO, life_inputs(b), LIFE_OWNERSHIP)
+        check((status, memory) == want, f'life-two-generations: pattern {name}')
+        patterns[name] = dict(board=list(b), middle=list(memory['middle'][:9]),
+                              next=list(memory['next']), status=status)
+    life['life-two-generations'] = dict(
+        boards_checked=len(every), slots=len(found), trace_entries=r['entries'],
+        schedule_shapes=len(r['shapes']), lowering_seconds=r['lowering_seconds'],
+        seconds=r['seconds'], patterns=patterns)
+    print(f'PASS: life-two-generations, all {len(every)} boards, {len(found)} slots, '
+          f'one schedule shape, {r["seconds"]} s')
+    for name, row in patterns.items():
+        print(f"  {name}: {''.join(map(str, row['board']))} -> "
+              f"{''.join(map(str, row['middle']))} -> {''.join(map(str, row['next']))}")
+
+    # 9. Life mutations. Each must change results, and must change them to
+    #    exactly what the fault predicts, on every board.
+    mutations = {}
+    for label, witness, mutation, predict in (
+            ('rule-entry-flip-padded', 'life-rule-flip-padded', None,
+             lambda b: reference(LIFE_FLIP_PADDED, life_inputs(b), LIFE_OWNERSHIP)),
+            ('rule-entry-flip-branch', 'life-rule-flip-branch', None,
+             lambda b: reference(LIFE_FLIP_BRANCH, life_inputs(b), LIFE_OWNERSHIP)),
+            ('worker-cell-shift-padded', 'life-one-generation-padded', 'worker-cell-shift',
+             lambda b: reference(LIFE_ONE_PADDED, life_inputs(shifted(LIFE_ONE_PADDED, b)),
+                                 LIFE_OWNERSHIP)),
+            ('worker-cell-shift-branch', 'life-one-generation-branch', 'worker-cell-shift',
+             lambda b: reference(LIFE_ONE_BRANCH, life_inputs(shifted(LIFE_ONE_BRANCH, b)),
+                                 LIFE_OWNERSHIP))):
+        r = runner.accept(witness, every, label, mutation, [predict(b) for b in boards])
+        check(r['differs'], f'mutation {label} was not detected')
+        mutations[label] = dict(boards=len(every), boards_changed=r['differs'],
+                                matches_prediction=True, seconds=r['seconds'])
+    life['mutations'] = mutations
+    print('PASS: Life mutations detected and match their predicted results (' +
+          ', '.join(f"{k}: {v['boards_changed']} boards changed"
+                    for k, v in mutations.items()) + ')')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output-dir', default=str(ROOT))
+    parser.add_argument('--probe-repetitions', type=int, default=200)
+    parser.add_argument('--suite', choices=('core', 'life', 'all'), default='all')
+    external = external_addresses()
+    parser.add_argument('--workers', type=int,
+                        default=len(external) if external else min(4, os.cpu_count() or 1))
+    args = parser.parse_args()
+    report = {'backend': 'mqtt-session-takeover', 'scope': SCOPE, 'suite': args.suite,
+              'limits': dict(max_slots=MAX_SLOTS, max_joint=MAX_JOINT)}
+    inventory = json.loads((ROOT / 'inventory.json').read_text())
+    bound = {e['id'] for e in inventory['entries'] if e['status'] == 'bound'}
+    begun = time.perf_counter()
+
+    with brokers(args.workers) as (addresses, versions):
+        check(all(v == 'mosquitto version 2.0.22' for v in versions),
+              f'expected Mosquitto 2.0.22 on every broker, found {versions}')
+        report['broker'] = versions[0]
+        report['brokers'] = len(addresses)
+        report['broker_source'] = 'MQTT_BROKERS' if external else 'local'
+        runner = Runner(addresses)
+        try:
+            results = runner.probes(args.probe_repetitions)
+            for runs, bad, _ in results:
+                check(set(runs) <= bound, 'a probe exercised an entry that is not bound')
+                for name, n in bad.items():
+                    check(n == 0, f'{name}: {n} probe runs disagreed')
+            report['probes'] = dict(runs_per_broker=results[0][0],
+                                    elapsed_seconds=round(max(s for *_, s in results), 3))
+            print(f'PASS: bound inventory entries re-verified on {len(addresses)} brokers')
+            started = time.perf_counter()
+            if args.suite in ('core', 'all'):
+                core_suite(runner, report)
+            if args.suite in ('life', 'all'):
+                life_suite(runner, report)
+            report['witness_seconds'] = round(time.perf_counter() - started, 3)
+        finally:
+            runner.close()
+
+    # 10. Fail-closed lowering, before any packet is sent.
+    rejected = {}
+    for label, program, ownership in rejected_programs():
+        try:
+            public_plan(program, ownership)
+            slots(program, ownership, {})
+        except UnsupportedProgram as exc:
+            rejected[label] = str(exc)
+        else:
+            check(False, f'{label} was not rejected')
+    report['rejected'] = rejected
+    print(f'PASS: {len(rejected)} unsupported programs rejected before execution')
+    report['total_seconds'] = round(time.perf_counter() - begun, 3)
+
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'acceptance_report.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(f"Broker: {report['broker']} x {report['brokers']} ({report['broker_source']})")
+    print(f"Total: {report['total_seconds']} s")
+    print(f"Report: {out / 'acceptance_report.json'}")
+
+
+if __name__ == '__main__':
+    main()

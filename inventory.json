@@ -1,0 +1,83 @@
+{
+  "target": "Eclipse Mosquitto 2.0.22, MQTT 3.1.1, default configuration with anonymous loopback listener and persistence off",
+  "frozen_before_witnesses": true,
+  "selection_note": "Candidates were chosen by the authors from the MQTT 3.1.1 specification and the Mosquitto source. This is not an automated search, and discovery time is not measured. Verification time is measured by the acceptance suite and written to acceptance_report.json.",
+  "entries": [
+    {
+      "id": "MQTT-RETAINED-WILL",
+      "status": "bound",
+      "operation": "MEMORY_CELL",
+      "behavior": "A Last Will with the retain flag replaces the retained message on its topic when it is published. Any later subscriber receives the latest value.",
+      "evidence": "MQTT 3.1.1 sections 3.1.2.5 to 3.1.2.7 and 3.3.1.3. Exercised by every probe and witness run.",
+      "documentation": "https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html",
+      "implementation_specific": false
+    },
+    {
+      "id": "MQTT-WILL-ON-CLEAN-TAKEOVER",
+      "status": "bound",
+      "operation": "SELECT_ON_EQUAL",
+      "behavior": "When a client connects with a client ID that is already connected and either session is clean, the broker closes the old connection and publishes its Last Will before it answers the new CONNECT. A different client ID has no effect.",
+      "evidence": "MQTT 3.1.1 section 3.1.4 requires the old client to be disconnected. Mosquitto src/handle_connect.c lines 193 to 198 send the will before CONNACK.",
+      "documentation": "https://github.com/eclipse-mosquitto/mosquitto/blob/v2.0.22/src/handle_connect.c",
+      "implementation_specific": false
+    },
+    {
+      "id": "MQTT-WILL-DISCARD-ON-PERSISTENT-TAKEOVER",
+      "status": "bound",
+      "operation": "SUPPRESS_ON_EQUAL",
+      "behavior": "When both the old and new MQTT 3.1.1 sessions are persistent, a takeover discards the old Last Will without publishing it.",
+      "evidence": "Mosquitto src/handle_connect.c lines 193 to 203 skip context__send_will and call will__clear. The MQTT 3.1.1 text does not settle this case, so the entry is specific to this broker version.",
+      "documentation": "https://github.com/eclipse-mosquitto/mosquitto/blob/v2.0.22/src/handle_connect.c",
+      "implementation_specific": true
+    },
+    {
+      "id": "MQTT-CLEAN-DISCONNECT-DISCARDS-WILL",
+      "status": "bound",
+      "operation": "RELEASE",
+      "behavior": "A DISCONNECT packet discards the Last Will.",
+      "evidence": "MQTT 3.1.1 section 3.14.4.",
+      "documentation": "https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html",
+      "implementation_specific": false
+    }
+  ],
+  "candidates_rejected": [
+    {
+      "candidate": "Will on network loss without DISCONNECT",
+      "reason": "Publication races with the observer's readback. The coordinator's clean takeover gives the same effect before CONNACK."
+    },
+    {
+      "candidate": "Topic wildcard matching",
+      "reason": "A match only delivers to a subscriber. Turning delivery into a state change needs a client handler that acts on it."
+    },
+    {
+      "candidate": "Shared subscriptions",
+      "reason": "Delivery order across group members is not deterministic."
+    },
+    {
+      "candidate": "Will Delay Interval and message expiry (MQTT 5)",
+      "reason": "Timing-based. The acceptance criterion requires an order-based schedule."
+    }
+  ],
+  "candidates_deferred": [
+    {
+      "candidate": "ACL checks on will publication",
+      "reason": "context__send_will applies the write ACL, so an ACL file could gate wills. It needs broker configuration chosen for the witness."
+    },
+    {
+      "candidate": "max_queued_messages drop on offline sessions",
+      "reason": "A bounded queue that drops beyond a limit may act as a counter. Bounded LOOP did not need it."
+    },
+    {
+      "candidate": "Bridges with topic remapping",
+      "reason": "Could chain stages between brokers. The mapping is static configuration."
+    }
+  ],
+  "discovery_cost": {
+    "candidates_considered": 11,
+    "candidates_bound": 4,
+    "candidates_rejected": 4,
+    "candidates_deferred": 3,
+    "verification": "See acceptance_report.json for probe counts and measured seconds."
+  },
+  "encoding_note": "The worker builds each client ID by copying a fixed, public subset of its own input bits, the top k bits of a byte, where k is set by the slot layout. It applies no test or arithmetic to its data. All comparisons happen in the broker's client ID lookup."
+}
