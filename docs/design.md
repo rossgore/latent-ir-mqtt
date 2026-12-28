@@ -53,22 +53,27 @@ is 1 go to `then`. Values whose result is 0 go to `orelse`. Any other value
 ends the path with status 2, as the language requires.
 
 A loop whose count depends on worker data is unrolled. Values with a
-negative count end with status 1. At stage i, values whose count is i
-leave the loop and continue after it. Values whose count is above i run
-the body with index i. The body may fork further. If any value could need
-more than 16 stages, the program is rejected. In practice the bound comes
-from an earlier guard in the program, such as the `LOOP` fixture's failure
-above 4.
+negative count end with status 1. At stage i, values whose count is i leave
+the loop and continue after it. Values whose count is above i run the body
+with index i. The body may fork further. If any value could need more than
+16 stages, the program is rejected. In practice the bound comes from an
+earlier guard in the program, such as the `LOOP` fixture's failure above 4.
+A loop with a literal count does not fork and is unrolled directly up to
+256 iterations.
 
 A load from a constant region may use an index that depends on worker
 data. The result is a table lookup, as in the Life rule table. A store may
 write a value that depends on worker data. It becomes one effect per value
 the store can write, each guarded by the inputs that produce that value.
-The path does not fork, so later statements see the stored table. This is
-how the second Life generation reads the middle board.
+If the target byte on the current path already holds a known,
+non-coordinator value equal to the value being stored, such as 0 in an
+untouched output byte, that no-op effect is omitted. The path does not
+fork, so later statements see the stored table. This is how the second
+Life generation reads the middle board.
 
-Every store and every final status becomes an effect, with the guard that
-holds at that point. Effects are listed in depth-first program order.
+Every emitted store and every final status becomes an effect, with the
+guard that holds at that point. Effects are listed in depth-first program
+order.
 
 Each factor's set of joint values is split into disjoint cubes. A cube
 fixes an aligned bit prefix of each byte, of the form "the top k bits
@@ -102,39 +107,46 @@ publication gate that realization needs 27 slots in place of 13.
 ## Game of Life
 
 The Life witnesses keep the language's contract. The worker owns the
-board, and each cell is declared to be 0 or 1. The visiting order is
-public. The rule and the stencil are constant regions of the program. The
-coordinator holds no private Life data. The one-generation programs are the
-vendored `latent_ir.life` programs in both formulations, unchanged. The
-padded formulation points outside neighbors at a zero padding cell. The
-branch formulation marks them and uses a `BRANCH` to supply 0. That
-`BRANCH` depends only on the constant stencil, so it is decided during
-lowering and adds no slots. Both formulations lower to the same 391
-slots.
+board or neighborhood, and each cell is declared to be 0 or 1. The
+visiting order is public. The rule and the stencil are constant regions of
+the program. The coordinator holds no private Life data.
+
+The one-generation whole-board programs for 3x3 and 6x6 are the vendored
+`latent_ir.life` programs, unchanged. The padded formulation points outside
+neighbors at a zero padding cell. The branch formulation marks them and
+uses a `BRANCH` to supply 0. That `BRANCH` depends only on the constant
+stencil, so it is decided during lowering and adds no slots. Both 3x3
+formulations lower to the same 181 slots.
 
 The cell loop and the neighbor loop have literal counts. The coordinator
 unrolls them without forking. The key for one cell is a table over the
-nine cells it reads. The rule lookup is a table over the same cells. The
-store becomes one effect that writes 1 and one that writes 0. Each is
-guarded by the neighborhoods that give that value, and the lowering splits
-each guard into cubes. Every neighborhood falls in exactly one cube, so
-exactly one slot fires per cell for every board. A center cell has 512
-neighborhoods and needs 84 cubes for live and 106 for dead, 190 in all. An
-edge cell reads six real cells and needs 40. A corner cell reads four and
-needs 10.
+nine cells it reads. The rule lookup is a table over the same cells.
+Because the output region starts at 0, the lowering emits only the live
+(value 1) effects. Each live neighborhood falls in exactly one cube, so
+one slot fires for each live output cell and none for a dead cell. A center
+cell has 512 neighborhoods and needs 84 cubes. An edge cell reads six real
+cells and needs 20. A corner cell reads four and needs 4. On 6x6 (4
+corners, 16 edges, 16 interior cells), one generation lowers to 1,681
+slots.
 
-The two-generation program writes the first generation to a scratch board
-and reads it for the second. Each middle cell is a table over the input
-board. Each output cell is a lookup over nine middle cells, so it becomes
-a table over all nine input cells. The lowering composes these tables. It
-does not ask the broker for intermediate results. The middle board needs
-the same 390 slots as one generation. The output board needs 1,153. The
-center output cell needs 176 and each corner 75 to 80. Most output slots
-read all nine input cells.
+The two-generation 3x3 program writes the first generation to a scratch
+board and reads it for the second. Each middle cell is a table over the
+input board. Each output cell is a lookup over nine middle cells, so it
+becomes a table over all nine input cells. The lowering composes these
+tables. It does not ask the broker for intermediate results. The middle
+board needs 180 slots and the output board needs 502, for 683 slots in
+total.
 
-The test process never sees a cell value. The broker decides, cell by
-cell, which slot's client ID matches the worker's, and the observer reads
-the retained board at the end.
+For arbitrary W x H boards, `life-cell-kernel` lowers a single cell's
+transition from its 9-byte neighborhood to 85 slots (84 cell slots plus
+one status slot). That slot count does not depend on W or H. Any W x H
+board, square or rectangular, advances one generation by running this
+fixed schedule once per cell. To run multiple generations on a large board
+such as 10x10, generation t+1's worker feeds the raw retained bytes
+published by the broker at generation t into generation t+1's fixed
+schedule. The worker still performs no rule lookup, neighbor counting, or
+branching, while the 3x3 two-generation witness preserves the stronger
+no-readback proof.
 
 No Life slot is a not-equal slot. Life uses three bound entries: the
 retained will, the will on clean takeover, and the clean disconnect. It
@@ -157,26 +169,29 @@ the observer. That candidate was rejected for this reason.
 | Publication gate | 13 (2 not-equal) | 40 |
 | Count capture | 19 | 58 |
 | `LOOP` fixture | 113 | 340 |
-| Life, one generation, either formulation | 391 | 1,174 |
-| Life, two generations | 1,544 | 4,633 |
+| Life, single-cell kernel (arbitrary W x H) | 85 | 256 |
+| Life, 3x3 one generation, either formulation | 181 | 544 |
+| Life, 3x3 two generations (one shot) | 683 | 2,050 |
+| Life, 6x6 one generation (one shot) | 1,681 | 5,044 |
 
 Slot count grows with the number of distinct paths and with the number of
 cubes per guard. Path count can grow exponentially with branch nesting and
 with the loop bound. Every input runs every slot, so the cost is set by the
-bound, not by the actual count. Lowering one Life generation takes under a
-second. Lowering two takes several seconds, once per process. The
-acceptance report records measured lowering and verification time.
+bound, not by the actual count. Lowering the single-cell kernel takes 0.06
+seconds, 3x3 one generation 0.13 seconds, 6x6 one generation 1.1 seconds,
+and 3x3 two generations 3.2 seconds, once per process. The acceptance
+report records measured lowering and verification time.
 
 ## Limits lifted in this version
 
-The previous version allowed a condition to depend on one worker byte. A
-condition, loop count, table index or stored value may now depend on
-several worker bytes, up to 4,096 joint values. A load from a constant
-region may now use an index that depends on worker data. A store may now
-write a value that depends on worker data, up to 16 values. Worker bytes
-may now declare a domain smaller than 0 through 255. These changes are what
-Life needs. The slot layouts of the earlier witnesses are unchanged, and a
-unit test checks that.
+A condition, loop count, table index or stored value may depend on several
+worker bytes, up to 4,096 joint values. A load from a constant region may
+use an index that depends on worker data. A store may write a value that
+depends on worker data, up to 16 values, and no-op writes of an untouched
+byte's initial value are omitted. Worker bytes may declare a domain smaller
+than 0 through 255. Literal loops may unroll up to 256 iterations without
+hitting the 16-stage limit for worker-dependent loops. The slot layouts of
+the earlier witnesses are unchanged, and a unit test checks that.
 
 ## Limits that remain
 
@@ -184,16 +199,16 @@ A test between two full-range worker bytes, such as "byte a equals byte
 b", spans 65,536 joint values and is rejected. A stored value that may
 take more than 16 values is rejected. A will's topic is fixed by the
 coordinator, so a store index may not depend on worker data. A load from a
-mutable region may not use an index that depends on worker data. A program
-may use at most 4,096 slots. Each of these would mean one slot per possible
-value. Life on a larger board, or for more generations, would exceed the
-slot limit.
+mutable region may not use an index that depends on worker data. A single
+program may use at most 4,096 slots, which bounds one-shot whole-board Life
+at 8x8 (3,521 slots). Larger boards and multi-generation runs beyond 3x3
+use the constant-size 85-slot single-cell kernel.
 
 ## Relation to defense
 
 Client ID takeover is a known weakness in MQTT deployments, usually
 discussed as session hijacking. This example shows that the same behavior
 is also a channel for computation that no participant performs, including
-bounded iteration and a full Life generation. That is relevant to designs
-that try to make such channels expensive to find and use. Nothing here
-establishes a hardness result.
+bounded iteration and full Game of Life boards of arbitrary size. That is
+relevant to designs that try to make such channels expensive to find and
+use. Nothing here establishes a hardness result.

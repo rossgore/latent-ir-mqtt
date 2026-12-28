@@ -13,10 +13,13 @@ The broker runs with a stock configuration. No plugin, bridge, ACL file, or
 custom message handler is used.
 
 The witnesses are the standalone `BRANCH` and `LOOP` fixtures, a count
-capture, a publication gate, and Conway's Game of Life. Life runs for one
-generation in both of the language's formulations and for two generations
-in one program. Every 3x3 board is checked against the reference
-interpreter.
+capture, a publication gate, and Conway's Game of Life. Life runs at three
+scales. On 3x3 boards it checks every board for one generation in both
+formulations and for two generations in one program. On 6x6 boards it runs
+one generation in one shot on named patterns and random boards. For
+arbitrary W x H boards, a single-cell neighborhood kernel lowers to a fixed
+85 slots independent of board size and steps a 10x10 glider and beacon
+board across 8 generations and a non-square 12x8 board.
 
 ## Why a coordination protocol
 
@@ -94,30 +97,39 @@ The host never decides how many iterations run or when to stop.
 
 ## How Life works
 
-The Life programs are the language's own. The one-generation programs come
-unchanged from `latent_ir.life`. A cell loop visits cells in the public
-order. A neighbor loop builds a 9-bit key from the cell and its eight
-neighbors through the constant stencil table. The rule table maps the key
-to the next state. The two-generation program in `witnesses.py` runs the
-same body twice, from the board to a middle board and from the middle
-board to the output.
+The whole-board Life programs are the language's own. The one-generation
+programs for 3x3 and 6x6 come unchanged from `latent_ir.life`. A cell loop
+visits cells in the public order. A neighbor loop builds a 9-bit key from
+the cell and its eight neighbors through the constant stencil table. The
+rule table maps the key to the next state. The two-generation 3x3 program
+in `witnesses.py` runs the same body twice, from the board to a middle
+board and from the middle board to the output.
 
 The worker owns the board. Each cell is declared to be 0 or 1, the same
 contract the reference `life.step` enforces. The coordinator holds no
 private Life data. Both loops have literal counts, so the coordinator
 unrolls them without forking. The rule lookup is a table over the joint
-values of the cells it reads. For each output cell, the coordinator groups
-the neighborhoods that give a live cell into cubes, and does the same for
-a dead cell. A cube fixes some cells to 0 or 1 and leaves the others free.
-Each cube is one positive slot whose will writes that state to the cell.
-Every neighborhood falls in exactly one cube, so one slot fires per cell. A
-free cell is read with 7 bits, the prefix that 0 and 1 share.
+values of the cells it reads. Because output and scratch regions start at
+0, writes that store 0 to an untouched byte are omitted. For each output
+cell, the coordinator groups the neighborhoods that give a live cell into
+disjoint cubes. Each cube is one positive slot whose will writes 1 to that
+cell. A free cell is read with 7 bits, the prefix that 0 and 1 share.
 
-The broker resolves every cell. One generation needs 391 slots. The center
-cell needs 190, each edge cell 40 and each corner cell 10, plus one status
-slot. Two generations need 1,544 slots. The middle board needs 390. The
-output board needs 1,153, because each output cell depends on all nine
-input cells. No Life slot uses the broker-specific discard.
+The broker resolves every cell. One 3x3 generation needs 181 slots. The
+center cell needs 84, each edge cell 20, and each corner cell 4, plus one
+status slot. Two 3x3 generations need 683 slots (180 for the middle board,
+502 for the output board, and one status slot). One 6x6 generation needs
+1,681 slots in one shot.
+
+For arbitrary W x H boards, `witnesses.py` defines a single-cell
+neighborhood kernel (`life-cell-kernel`). It takes 9 binary input cells and
+writes 1 output cell. It lowers to a constant 85 slots (84 cell slots plus
+one status slot), independent of board dimensions. Any W x H board steps
+one generation by applying that fixed 85-slot schedule to each cell's 3x3
+neighborhood. For multi-generation stepping on large boards, generation
+t+1's worker feeds the raw retained bytes published by the broker at
+generation t into the next round's fixed schedule without evaluating any
+Life rule. No Life slot uses the broker-specific discard.
 
 ## What is verified
 
@@ -167,11 +179,10 @@ checks one equivalence. Replacing the not-equal slots with positive prefix
 blocks gives the same results, so the broker-specific behavior is a
 cheaper realization, not the only one.
 
-It runs one Life generation on all 512 boards in both formulations, and
-two generations on all 512 boards. Each matches the reference interpreter
-with one schedule shape. The report records the blinker, the block, the
-all-dead board and the all-live board. A horizontal blinker becomes
-vertical after one generation and returns after two.
+It runs one 3x3 Life generation on all 512 boards in both formulations, and
+two 3x3 generations on all 512 boards in one shot. Each matches the
+reference interpreter with one schedule shape. The report records the
+blinker, the block, the all-dead board and the all-live board.
 
 | Pattern | Board | One generation | Two generations |
 |---|---|---|---|
@@ -180,21 +191,35 @@ vertical after one generation and returns after two.
 | All dead | `000000000` | `000000000` | `000000000` |
 | All live | `111111111` | `101000101` | `000000000` |
 
-It runs two Life mutations on all 512 boards in both formulations. The
+It runs two Life mutations on all 512 boards in both 3x3 formulations. The
 first gives the coordinator a rule table with one entry flipped, the entry
 that keeps a blinker's center alive. The second makes the worker read the
 next cell in place of the current one. Each mutation must change some
 results, and every result must equal what the fault predicts when the
 reference interpreter runs it.
 
-It checks that eight unsupported programs are rejected before any packet
+It runs one 6x6 Life generation in one shot (1,681 slots) on five named
+patterns (glider, toad, beacon, loaf, boat) plus 20 seeded random boards.
+All 25 boards match the reference interpreter with one schedule shape.
+
+It runs the 85-slot single-cell neighborhood kernel on all 512 possible
+3x3 neighborhoods, then uses it to step a 10x10 board (glider plus
+period-2 beacon) across 8 generations (800 broker cell runs) and a
+non-square 12x8 board (96 cells) for one generation. The glider translates
+by (+2, +2) and the beacon completes four full oscillation cycles. The
+acceptance output prints ASCII board frames from the broker's retained
+state, and the report records every frame.
+
+It checks that nine unsupported programs are rejected before any packet
 is sent.
 
 The unit tests in `tests/` replay the slot semantics without a broker. They
-cover every count byte for `LOOP`, every tag byte for the gate, and every
-board for each Life witness. They check that cubes are disjoint and cover
-exactly the values they stand for, that every Life cell is written by
-exactly one slot on every board, and that the slot counts of the earlier
+cover every count byte for `LOOP`, every tag byte for the gate, every 3x3
+board for one and two generations, the 6x6 named and random boards, all
+512 neighborhoods for the single-cell kernel, and arbitrary W x H stepping
+on 10x10 and 12x8 boards. They check that cubes are disjoint and cover
+exactly the values they stand for, that each live cell is written by one
+slot and each dead cell by none, and that the slot counts of the earlier
 witnesses are unchanged.
 
 ## Running it
@@ -232,10 +257,12 @@ number of brokers and processes. To use running brokers, set
 `MQTT_BROKERS` to a list such as `broker1:1883,broker2:1883`.
 
 The suite writes `acceptance_report.json` with probe counts, slot counts,
-trace sizes, measured lowering and verification time, per-case results and
-rejection reasons. On a two-core machine with two brokers, the full suite
-took 437 seconds. Two Life generations on all 512 boards took 135 seconds
-of that. The core suite alone took 44 seconds.
+trace sizes, measured lowering and verification time, per-case results,
+ASCII board frames, and rejection reasons. On a two-core machine with two
+brokers, the full suite took 299 seconds. That includes all 512 3x3 boards
+for one and two generations (21 s and 62 s), 25 6x6 boards (8 s), all 512
+kernel neighborhoods (16 s), 8 generations of the 10x10 board (25 s), and
+the 12x8 board (3 s).
 
 ## Files
 
@@ -245,7 +272,7 @@ of that. The core suite alone took 44 seconds.
 | `parties.py` | Coordinator, worker and observer, each with only its own inputs |
 | `mqtt_wire.py` | A minimal MQTT 3.1.1 client with no dependencies |
 | `broker.py` | Starts isolated brokers on loopback ports, or connects to listed ones |
-| `witnesses.py` | The publication gate, count capture and Life programs |
+| `witnesses.py` | The publication gate, count capture, 3x3 and 6x6 Life, and the single-cell kernel |
 | `inventory.json` | The frozen inventory with rejected and deferred candidates |
 | `run_acceptance.py` | The acceptance suite |
 | `Dockerfile`, `compose.yaml`, `docker/mosquitto.conf` | The harness image and the broker services |
@@ -259,16 +286,19 @@ worker bytes, up to 4,096 joint values. A Life neighborhood is 512. Two
 full-range bytes are 65,536, so a test such as "byte a equals byte b" is
 still rejected. A stored value from worker data may take at most 16
 values. Store indices may not depend on worker data. A load index may
-depend on worker data only for a constant region. Loop counts must be
-bounded by the program at 16 or fewer stages. A condition or count decided
-by coordinator data alone is rejected, as is any program whose slot layout
+depend on worker data only for a constant region. Worker-dependent loop
+counts must be bounded by the program at 16 or fewer stages, and literal
+loop counts at 256 or fewer iterations. A condition or count decided by
+coordinator data alone is rejected, as is any program whose slot layout
 would differ between coordinator values.
 
 The number of slots grows with the number of distinct paths and with the
 number of cubes per guard. The schedule runs every slot for every input,
-so work scales with the bound, not with the actual count. A program may
-use at most 4,096 slots. Two Life generations on a 3x3 board use 1,544.
-Larger boards or more generations would need more slots than that.
+so work scales with the bound, not with the actual count. A single program
+may use at most 4,096 slots. One-shot whole-board Life fits up to 8x8
+(3,521 slots). Larger or non-square boards run through the 85-slot
+single-cell kernel, which has constant slot count independent of board
+size.
 
 The not-equal discard is specific to Mosquitto 2.0.22. Other brokers may
 differ, and the suite will show it.

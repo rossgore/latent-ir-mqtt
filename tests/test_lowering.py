@@ -3,25 +3,33 @@ from itertools import product
 import unittest
 
 from examples.control_flow_conformance import BRANCH, CASES, LOOP
-from latent_ir import execute
-from mqtt_lowering import (FULL, UnsupportedProgram, blocks, cubes, effects, layout, project,
-                           public_plan, slots)
-from witnesses import (COUNT_CAPTURE, FIXTURE_OWNERSHIP, GATE_OWNERSHIP, LIFE_DOMAINS_PADDED,
+from latent_ir import Const, Loop, Program, Region, Store, execute
+from mqtt_lowering import (FULL, MAX_LITERAL_LOOP, UnsupportedProgram, blocks, cubes, effects,
+                           layout, project, public_plan, slots)
+from witnesses import (COUNT_CAPTURE, FIXTURE_OWNERSHIP, GATE_OWNERSHIP,
+                       LIFE_10X10_GLIDER_BEACON, LIFE_12X8_TOAD_GLIDER, LIFE_6X6,
+                       LIFE_6X6_CELLS, LIFE_6X6_DOMAINS, LIFE_6X6_PATTERNS, LIFE_6X6_PUBLIC,
+                       LIFE_CELL, LIFE_CELL_DOMAINS, LIFE_CELL_OWNERSHIP, LIFE_DOMAINS_PADDED,
                        LIFE_OWNERSHIP, LIFE_PATTERNS, LIFE_PUBLIC, LIFE_TWO, LIFE_WITNESSES,
-                       PUBLICATION_GATE, life_boards)
+                       PUBLICATION_GATE, life_boards, neighborhoods, random_boards)
 
 # Layout sizes from the v2 lowering. The v3 lowering must reproduce them.
 EXISTING_SLOTS = {'branch': 12, 'loop': 113, 'count': 19, 'gate': 13, 'gate-positive': 27}
-LIFE_SLOTS = {'life-one-generation-padded': 391, 'life-one-generation-branch': 391,
-              'life-two-generations': 1544}
+LIFE_SLOTS = {
+    'life-one-generation-padded': 181,
+    'life-one-generation-branch': 181,
+    'life-two-generations': 683,
+    'life-6x6-padded': 1681,
+    'life-cell-kernel': 85,
+}
 _LIFE = {}
 
 
-def life_slots(program, domains):
-    if program.name not in _LIFE:
-        _LIFE[program.name] = slots(program, LIFE_OWNERSHIP, {}, public=LIFE_PUBLIC,
-                                    domains=domains)
-    return _LIFE[program.name]
+def life_slots(program, ownership, public, domains):
+    key = id(program)
+    if key not in _LIFE:
+        _LIFE[key] = slots(program, ownership, {}, public=public, domains=domains)
+    return _LIFE[key]
 
 
 def fire(found, worker):
@@ -35,7 +43,8 @@ def fire(found, worker):
 
 def apply(program, ownership, fired):
     status, memory = None, {r.name: bytearray(r.init or bytes(r.size))
-                            for r in program.regions if r.name not in ownership}
+                            for r in program.regions
+                            if r.name not in ownership and r.role != 'const'}
     for s in fired:
         if s.effect.kind == 'status':
             status = s.effect.value
@@ -54,7 +63,17 @@ def simulate(program, ownership, inputs):
 
 def reference(program, ownership, inputs):
     status, memory = execute(program, inputs)
-    return status, {k: v for k, v in memory.items() if k not in ownership}
+    return status, {k: v for k, v in memory.items()
+                    if k not in ownership and program.region(k).role != 'const'}
+
+
+def reference_grid_step(grid, width, height):
+    """Reference Conway's Game of Life step on an arbitrary W x H dead-exterior board."""
+    out = bytearray(width * height)
+    for idx, nb in enumerate(neighborhoods(grid, width, height)):
+        _, mem = execute(LIFE_CELL, {'neighborhood': nb})
+        out[idx] = mem['next'][0]
+    return bytes(out)
 
 
 class LoweringTests(unittest.TestCase):
@@ -111,6 +130,13 @@ class LoweringTests(unittest.TestCase):
         self.assertEqual(stages, {0, 1, 2, 3})
         self.assertTrue(effects(BRANCH, FIXTURE_OWNERSHIP, {}))
 
+    def test_literal_loop_limit_is_enforced(self):
+        over = Program((Region('o', 1, role='output'),), (),
+                       (Loop('i', Const(MAX_LITERAL_LOOP + 1),
+                             (Store('o', Const(0), Const(1)),)),))
+        with self.assertRaises(UnsupportedProgram):
+            slots(over, {}, {})
+
     def test_cubes_partition_their_rows(self):
         bit = frozenset({0, 1})
         domains = {('a', k): bit for k in range(4)}
@@ -126,7 +152,7 @@ class LoweringTests(unittest.TestCase):
 
     def test_life_by_slot_semantics_on_every_board(self):
         for label, program, domains in LIFE_WITNESSES:
-            found = life_slots(program, domains)
+            found = life_slots(program, LIFE_OWNERSHIP, LIFE_PUBLIC, domains)
             self.assertEqual(len(found), LIFE_SLOTS[label])
             self.assertTrue(all(s.mode == 'positive' for s in found))
             for board in life_boards():
@@ -138,26 +164,69 @@ class LoweringTests(unittest.TestCase):
                                      reference(program, LIFE_OWNERSHIP, inputs))
 
     def test_life_slots_are_disjoint_per_cell(self):
-        """Every cell is written by exactly one slot on every board."""
+        """Each live cell is written by one slot and each dead cell by none."""
         for label, program, domains in LIFE_WITNESSES:
-            found = life_slots(program, domains)
+            found = life_slots(program, LIFE_OWNERSHIP, LIFE_PUBLIC, domains)
             size = program.region('board').size
+            regions = ('middle', 'next') if program is LIFE_TWO else ('next',)
             for board in life_boards():
                 worker = {'board': (board + bytes(size))[:size]}
-                targets = [s.effect.target for s in fire(found, worker) if s.effect.target]
-                regions = ('middle', 'next') if program is LIFE_TWO else ('next',)
+                fired = fire(found, worker)
+                targets = [s.effect.target for s in fired if s.effect.target]
+                _, mem = apply(program, LIFE_OWNERSHIP, fired)
+                expected_live = [(r, k) for r in regions for k in range(9) if mem[r][k] == 1]
                 with self.subTest(witness=label, board=board.hex()):
-                    self.assertEqual(sorted(targets),
-                                     [(r, k) for r in regions for k in range(9)])
+                    self.assertEqual(sorted(targets), expected_live)
 
     def test_life_patterns(self):
-        found = life_slots(LIFE_TWO, LIFE_DOMAINS_PADDED)
+        found = life_slots(LIFE_TWO, LIFE_OWNERSHIP, LIFE_PUBLIC, LIFE_DOMAINS_PADDED)
         blinker = LIFE_PATTERNS['blinker-horizontal']
         status, memory = apply(LIFE_TWO, LIFE_OWNERSHIP,
                                fire(found, {'board': blinker + b'\x00'}))
         self.assertEqual(status, 0)
         self.assertEqual(memory['middle'][:9], LIFE_PATTERNS['blinker-vertical'])
         self.assertEqual(memory['next'], blinker)
+
+    def test_life_6x6_by_slot_semantics(self):
+        found = life_slots(LIFE_6X6, LIFE_OWNERSHIP, LIFE_6X6_PUBLIC, LIFE_6X6_DOMAINS)
+        self.assertEqual(len(found), LIFE_SLOTS['life-6x6-padded'])
+        self.assertTrue(all(s.mode == 'positive' for s in found))
+        sample = list(LIFE_6X6_PATTERNS.values()) + random_boards(LIFE_6X6_CELLS, 20)
+        size = LIFE_6X6.region('board').size
+        for b in sample:
+            inputs = dict(board=b, **LIFE_6X6_PUBLIC)
+            worker = {'board': (b + bytes(size))[:size]}
+            self.assertEqual(apply(LIFE_6X6, LIFE_OWNERSHIP, fire(found, worker)),
+                             reference(LIFE_6X6, LIFE_OWNERSHIP, inputs))
+
+    def test_life_cell_kernel_on_every_neighborhood(self):
+        found = life_slots(LIFE_CELL, LIFE_CELL_OWNERSHIP, None, LIFE_CELL_DOMAINS)
+        self.assertEqual(len(found), LIFE_SLOTS['life-cell-kernel'])
+        self.assertTrue(all(s.mode == 'positive' for s in found))
+        for nb in life_boards():
+            inputs = {'neighborhood': nb}
+            self.assertEqual(apply(LIFE_CELL, LIFE_CELL_OWNERSHIP, fire(found, inputs)),
+                             reference(LIFE_CELL, LIFE_CELL_OWNERSHIP, inputs))
+
+    def test_arbitrary_grid_stepping_by_slot_semantics(self):
+        found = life_slots(LIFE_CELL, LIFE_CELL_OWNERSHIP, None, LIFE_CELL_DOMAINS)
+        grid = LIFE_10X10_GLIDER_BEACON
+        for _ in range(8):
+            next_cells = bytearray()
+            for nb in neighborhoods(grid, 10, 10):
+                status, mem = apply(LIFE_CELL, LIFE_CELL_OWNERSHIP,
+                                    fire(found, {'neighborhood': nb}))
+                self.assertEqual(status, 0)
+                next_cells.append(mem['next'][0])
+            want = reference_grid_step(grid, 10, 10)
+            self.assertEqual(bytes(next_cells), want)
+            grid = bytes(next_cells)
+        # Non-square 12x8 board with the same 85-slot kernel.
+        non_square = bytearray(
+            apply(LIFE_CELL, LIFE_CELL_OWNERSHIP, fire(found, {'neighborhood': nb}))[1]['next'][0]
+            for nb in neighborhoods(LIFE_12X8_TOAD_GLIDER, 12, 8)
+        )
+        self.assertEqual(bytes(non_square), reference_grid_step(LIFE_12X8_TOAD_GLIDER, 12, 8))
 
     def test_life_rejects_a_board_outside_its_domain(self):
         program, domains = LIFE_WITNESSES[0][1], {'board': (frozenset({0, 1}),) * 3}

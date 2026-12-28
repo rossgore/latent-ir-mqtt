@@ -6,7 +6,7 @@ Mosquitto 2.0.22 brokers from MOSQUITTO, or `mosquitto` on PATH. Exit
 status is nonzero on any failure.
 
   --suite core   standalone fixtures, count capture, publication gate
-  --suite life   Game of Life, one and two generations, every 3x3 board
+  --suite life   Game of Life: 3x3 (1 and 2 gen), 6x6, and arbitrary W x H
   --suite all    both
 
 Inputs are split across brokers. Each broker gets one process. Each
@@ -27,13 +27,17 @@ from examples.control_flow_conformance import BRANCH, CASES, LOOP
 from latent_ir import (BinOp, Branch, Const, Eq, Load, Loop, Or, Program, Region, Store,
                        execute)
 from latent_ir.life import generation_program, rule_table
-from mqtt_lowering import (MAX_JOINT, MAX_SLOTS, SCOPE, UnsupportedProgram, public_plan,
-                           slots)
+from mqtt_lowering import (MAX_JOINT, MAX_LITERAL_LOOP, MAX_SLOTS, SCOPE,
+                           UnsupportedProgram, public_plan, slots)
 from mqtt_wire import Client
 from parties import EQUIVALENT, lowered_slots, run
-from witnesses import (COUNT_CAPTURE, FIXTURE_OWNERSHIP, GATE_OWNERSHIP, LIFE_DOMAINS_BRANCH,
+from witnesses import (COUNT_CAPTURE, FIXTURE_OWNERSHIP, GATE_OWNERSHIP,
+                       LIFE_10X10_GLIDER_BEACON, LIFE_12X8_TOAD_GLIDER, LIFE_6X6,
+                       LIFE_6X6_CELLS, LIFE_6X6_DOMAINS, LIFE_6X6_PATTERNS, LIFE_6X6_PUBLIC,
+                       LIFE_CELL, LIFE_CELL_DOMAINS, LIFE_CELL_OWNERSHIP, LIFE_DOMAINS_BRANCH,
                        LIFE_DOMAINS_PADDED, LIFE_ONE_BRANCH, LIFE_ONE_PADDED, LIFE_OWNERSHIP,
-                       LIFE_PATTERNS, LIFE_PUBLIC, LIFE_TWO, PUBLICATION_GATE, life_boards)
+                       LIFE_PATTERNS, LIFE_PUBLIC, LIFE_TWO, PUBLICATION_GATE, format_grid,
+                       life_boards, neighborhoods, random_boards)
 
 ROOT = Path(__file__).resolve().parent
 NAMES = count()
@@ -52,19 +56,27 @@ def flipped_rule():
 LIFE_FLIP_PADDED = generation_program(flipped_rule(), 'padded')
 LIFE_FLIP_BRANCH = generation_program(flipped_rule(), 'branch')
 
+# (program, ownership, domains, lowered, public)
 # Programs are named so worker processes rebuild them instead of receiving copies.
 WITNESSES = {
-    'branch-fixture': (BRANCH, FIXTURE_OWNERSHIP, None, None),
-    'loop-fixture': (LOOP, FIXTURE_OWNERSHIP, None, None),
-    'count-capture': (COUNT_CAPTURE, FIXTURE_OWNERSHIP, None, None),
-    'publication-gate': (PUBLICATION_GATE, GATE_OWNERSHIP, None, None),
-    'life-one-generation-padded': (LIFE_ONE_PADDED, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED, None),
-    'life-one-generation-branch': (LIFE_ONE_BRANCH, LIFE_OWNERSHIP, LIFE_DOMAINS_BRANCH, None),
-    'life-two-generations': (LIFE_TWO, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED, None),
+    'branch-fixture': (BRANCH, FIXTURE_OWNERSHIP, None, None, None),
+    'loop-fixture': (LOOP, FIXTURE_OWNERSHIP, None, None, None),
+    'count-capture': (COUNT_CAPTURE, FIXTURE_OWNERSHIP, None, None, None),
+    'publication-gate': (PUBLICATION_GATE, GATE_OWNERSHIP, None, None, None),
+    'life-one-generation-padded': (LIFE_ONE_PADDED, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED,
+                                   None, LIFE_PUBLIC),
+    'life-one-generation-branch': (LIFE_ONE_BRANCH, LIFE_OWNERSHIP, LIFE_DOMAINS_BRANCH,
+                                   None, LIFE_PUBLIC),
+    'life-two-generations': (LIFE_TWO, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED,
+                             None, LIFE_PUBLIC),
     'life-rule-flip-padded': (LIFE_ONE_PADDED, LIFE_OWNERSHIP, LIFE_DOMAINS_PADDED,
-                              LIFE_FLIP_PADDED),
+                              LIFE_FLIP_PADDED, LIFE_PUBLIC),
     'life-rule-flip-branch': (LIFE_ONE_BRANCH, LIFE_OWNERSHIP, LIFE_DOMAINS_BRANCH,
-                              LIFE_FLIP_BRANCH),
+                              LIFE_FLIP_BRANCH, LIFE_PUBLIC),
+    'life-6x6-padded': (LIFE_6X6, LIFE_OWNERSHIP, LIFE_6X6_DOMAINS,
+                        None, LIFE_6X6_PUBLIC),
+    'life-cell-kernel': (LIFE_CELL, LIFE_CELL_OWNERSHIP, LIFE_CELL_DOMAINS,
+                         None, None),
 }
 
 
@@ -88,8 +100,8 @@ def reference(program, inputs, ownership):
     return status, {k: v for k, v in memory.items() if k in shown}
 
 
-def life_inputs(board):
-    return dict(board=board, **LIFE_PUBLIC)
+def life_inputs(board, public=None):
+    return dict(board=board, **(LIFE_PUBLIC if public is None else public))
 
 
 def shifted(program, board):
@@ -153,13 +165,13 @@ def probe(address, repetitions):
 
 def _chunk(task):
     """Run one share of the inputs on one broker. Runs in a worker process."""
-    address, witness, mutation, inputs_list, expected = task
-    program, ownership, domains, lowered = WITNESSES[witness]
+    address, witness, mutation, inputs_list, expected, collect_next = task
+    program, ownership, domains, lowered, public = WITNESSES[witness]
     started = time.perf_counter()
-    if ownership is LIFE_OWNERSHIP:     # lowered once per process, then cached
-        lowered_slots(lowered or program, ownership, {}, public=LIFE_PUBLIC, domains=domains)
+    if domains is not None:             # lowered once per process, then cached
+        lowered_slots(lowered or program, ownership, {}, public=public, domains=domains)
     lowering = time.perf_counter() - started
-    shapes, wrong, differs, entries = set(), [], 0, 0
+    shapes, wrong, differs, entries, outputs = set(), [], 0, 0, []
     for inputs, want in zip(inputs_list, expected):
         status, memory, trace = run(address, prefix(), program, ownership, inputs,
                                     mutation=mutation, lowered=lowered, domains=domains)
@@ -168,11 +180,13 @@ def _chunk(task):
             wrong.append(_plain(inputs, got, want))
         if mutation or lowered is not None:
             differs += got != reference(program, inputs, ownership)
+        if collect_next:
+            outputs.append(memory['next'])
         shapes.add(hashlib.sha256(repr(trace).encode()).hexdigest())
         entries = len(trace)
     return dict(wrong=wrong[:3], wrong_count=len(wrong), differs=differs, shapes=shapes,
                 entries=entries, runs=len(inputs_list), lowering=lowering,
-                seconds=time.perf_counter() - started)
+                outputs=outputs, seconds=time.perf_counter() - started)
 
 
 def _plain(inputs, got, want):
@@ -191,38 +205,60 @@ class Runner:
         self.pool.close()
         self.pool.join()
 
-    def differential(self, witness, inputs_list, mutation=None, expected=None):
+    def differential(self, witness, inputs_list, mutation=None, expected=None,
+                     collect_next=False):
         """Run every input across the brokers. Compare with `expected`.
 
         `expected` defaults to the reference interpreter on the unmutated
         program. A mutation passes its own prediction of the faulty result.
         """
-        program, ownership, _, _ = WITNESSES[witness]
+        program, ownership, _, _, _ = WITNESSES[witness]
         if expected is None:
             expected = [reference(program, inputs, ownership) for inputs in inputs_list]
         n = len(self.addresses)
-        tasks = [(self.addresses[j], witness, mutation, inputs_list[j::n], expected[j::n])
-                 for j in range(n) if inputs_list[j::n]]
+        active = [j for j in range(n) if inputs_list[j::n]]
+        tasks = [(self.addresses[j], witness, mutation, inputs_list[j::n], expected[j::n],
+                  collect_next) for j in active]
         started = time.perf_counter()
         parts = self.pool.map(_chunk, tasks)
-        merged = dict(wrong=[w for p in parts for w in p['wrong']],
-                      wrong_count=sum(p['wrong_count'] for p in parts),
-                      differs=sum(p['differs'] for p in parts),
-                      shapes=set().union(*(p['shapes'] for p in parts)),
-                      entries=max(p['entries'] for p in parts),
-                      runs=sum(p['runs'] for p in parts),
-                      lowering_seconds=round(max(p['lowering'] for p in parts), 3),
-                      seconds=round(time.perf_counter() - started, 3))
-        return merged
+        ordered = None
+        if collect_next:
+            ordered = [None] * len(inputs_list)
+            for j, part in zip(active, parts):
+                for offset, value in enumerate(part['outputs']):
+                    ordered[j + offset * n] = value
+        return dict(wrong=[w for p in parts for w in p['wrong']],
+                    wrong_count=sum(p['wrong_count'] for p in parts),
+                    differs=sum(p['differs'] for p in parts),
+                    shapes=set().union(*(p['shapes'] for p in parts)),
+                    entries=max(p['entries'] for p in parts),
+                    runs=sum(p['runs'] for p in parts),
+                    lowering_seconds=round(max(p['lowering'] for p in parts), 3),
+                    outputs=ordered,
+                    seconds=round(time.perf_counter() - started, 3))
 
-    def accept(self, witness, inputs_list, label, mutation=None, expected=None):
-        result = self.differential(witness, inputs_list, mutation, expected)
+    def accept(self, witness, inputs_list, label, mutation=None, expected=None,
+               collect_next=False):
+        result = self.differential(witness, inputs_list, mutation, expected,
+                                   collect_next=collect_next)
         if result['wrong']:
             first = result['wrong'][0]
             check(False, f"{label}: {first['inputs']} gave {first['got']}, "
                          f"expected {first['want']} ({result['wrong_count']} mismatches)")
         check(len(result['shapes']) == 1, f'{label}: the schedule shape changed with the input')
         return result
+
+    def step_grid(self, width, height, grid, label):
+        """Advance an arbitrary W x H board one generation through the broker.
+
+        Every cell's 3x3 neighborhood is evaluated by the fixed 85-slot
+        `life-cell-kernel` witness. The returned bytes come directly from the
+        broker's retained outputs, verified against the reference interpreter.
+        """
+        inputs_list = [{'neighborhood': nb} for nb in neighborhoods(grid, width, height)]
+        r = self.accept('life-cell-kernel', inputs_list, label, collect_next=True)
+        next_grid = bytes(cell[0] for cell in r['outputs'])
+        return next_grid, r
 
     def probes(self, repetitions):
         tasks = [(a, repetitions) for a in self.addresses]
@@ -264,6 +300,9 @@ def rejected_programs():
         ('loop-count-without-a-bound',
          Program((w('c'), out()), (), (Loop('i', Load('c', Const(0)), store),)),
          {'c': 'worker'}),
+        ('literal-loop-count-above-limit',
+         Program((out(),), (), (Loop('i', Const(MAX_LITERAL_LOOP + 1), store),)),
+         {}),
         ('stored-value-with-too-many-worker-values',
          Program((w('c'), out()), (), (Store('o', Const(0), Load('c', Const(0))),)),
          {'c': 'worker'}),
@@ -369,7 +408,7 @@ def life_suite(runner, report):
     every = [life_inputs(b) for b in boards]
     life = report.setdefault('life', {})
 
-    # 6 and 7. One generation, both formulations, every 3x3 board.
+    # 6 and 7. One generation on 3x3, both formulations, every board.
     for witness, program in (('life-one-generation-padded', LIFE_ONE_PADDED),
                              ('life-one-generation-branch', LIFE_ONE_BRANCH)):
         r = runner.accept(witness, every, witness)
@@ -394,7 +433,7 @@ def life_suite(runner, report):
             print(f"  {name}: {''.join(map(str, row['board']))} -> "
                   f"{''.join(map(str, row['next']))}")
 
-    # 8. Two generations, every 3x3 board.
+    # 8. Two generations on 3x3, every board, one shot with no readback.
     r = runner.accept('life-two-generations', every, 'life-two-generations')
     found = lowered_slots(LIFE_TWO, LIFE_OWNERSHIP, {}, public=LIFE_PUBLIC,
                           domains=LIFE_DOMAINS_PADDED)
@@ -416,8 +455,7 @@ def life_suite(runner, report):
         print(f"  {name}: {''.join(map(str, row['board']))} -> "
               f"{''.join(map(str, row['middle']))} -> {''.join(map(str, row['next']))}")
 
-    # 9. Life mutations. Each must change results, and must change them to
-    #    exactly what the fault predicts, on every board.
+    # 9. Life mutations on 3x3. Each must change results to match the fault.
     mutations = {}
     for label, witness, mutation, predict in (
             ('rule-entry-flip-padded', 'life-rule-flip-padded', None,
@@ -439,6 +477,79 @@ def life_suite(runner, report):
           ', '.join(f"{k}: {v['boards_changed']} boards changed"
                     for k, v in mutations.items()) + ')')
 
+    # 10. One generation on 6x6 in one shot (named patterns plus 20 random boards).
+    named_6x6 = list(LIFE_6X6_PATTERNS.items())
+    rand_6x6 = random_boards(LIFE_6X6_CELLS, 20)
+    inputs_6x6 = [life_inputs(b, LIFE_6X6_PUBLIC) for _, b in named_6x6]
+    inputs_6x6 += [life_inputs(b, LIFE_6X6_PUBLIC) for b in rand_6x6]
+    r = runner.accept('life-6x6-padded', inputs_6x6, 'life-6x6-padded', collect_next=True)
+    found_6x6 = lowered_slots(LIFE_6X6, LIFE_OWNERSHIP, {}, public=LIFE_6X6_PUBLIC,
+                              domains=LIFE_6X6_DOMAINS)
+    patterns_6x6 = {}
+    for (name, b), nxt in zip(named_6x6, r['outputs']):
+        patterns_6x6[name] = dict(
+            live_before=sum(b), live_after=sum(nxt),
+            before=format_grid(b, 6, 6), after=format_grid(nxt, 6, 6))
+    life['life-6x6-padded'] = dict(
+        named_patterns=len(named_6x6), random_boards=len(rand_6x6),
+        boards_checked=len(inputs_6x6), slots=len(found_6x6),
+        trace_entries=r['entries'], schedule_shapes=len(r['shapes']),
+        lowering_seconds=r['lowering_seconds'], seconds=r['seconds'],
+        patterns=patterns_6x6)
+    print(f'PASS: life-6x6-padded, {len(named_6x6)} named patterns and {len(rand_6x6)} random '
+          f'boards, {len(found_6x6)} slots, one schedule shape, {r["seconds"]} s')
+    for name, row in patterns_6x6.items():
+        print(f"  {name}: live {row['live_before']} -> {row['live_after']}")
+
+    # 11. Single-cell neighborhood kernel (85 slots, independent of board size).
+    kernel_inputs = [{'neighborhood': nb} for nb in boards]
+    r = runner.accept('life-cell-kernel', kernel_inputs, 'life-cell-kernel')
+    found_cell = lowered_slots(LIFE_CELL, LIFE_CELL_OWNERSHIP, {}, domains=LIFE_CELL_DOMAINS)
+    life['life-cell-kernel'] = dict(
+        neighborhoods_checked=len(kernel_inputs), slots=len(found_cell),
+        trace_entries=r['entries'], schedule_shapes=len(r['shapes']),
+        lowering_seconds=r['lowering_seconds'], seconds=r['seconds'])
+    print(f'PASS: life-cell-kernel, all {len(kernel_inputs)} neighborhoods, {len(found_cell)} '
+          f'slots, one schedule shape, {r["seconds"]} s')
+
+    # 12. Arbitrary W x H stepping via the 85-slot kernel: 10x10 glider + beacon
+    #     for 8 generations, feeding broker retained state into the next step.
+    generations = 8
+    grid = LIFE_10X10_GLIDER_BEACON
+    frames = [format_grid(grid, 10, 10)]
+    step_seconds = []
+    started_10x10 = time.perf_counter()
+    for gen in range(1, generations + 1):
+        grid, step_r = runner.step_grid(10, 10, grid, f'life-10x10-gen-{gen}')
+        frames.append(format_grid(grid, 10, 10))
+        step_seconds.append(step_r['seconds'])
+    elapsed_10x10 = round(time.perf_counter() - started_10x10, 3)
+    # After 8 generations, the glider has shifted (+2, +2) and the beacon is back
+    # in its initial phase, so total live cells stay at 13.
+    check(sum(grid) == 13, f'life-10x10 expected 13 live cells at gen 8, got {sum(grid)}')
+    life['life-arbitrary-10x10'] = dict(
+        width=10, height=10, generations=generations,
+        cells_per_generation=100, total_cell_executions=100 * generations,
+        slots_per_cell=len(found_cell), seconds=elapsed_10x10,
+        per_generation_seconds=step_seconds, frames=frames)
+    print(f'PASS: life-arbitrary-10x10, {generations} generations of glider + beacon '
+          f'({100 * generations} broker cell runs, {len(found_cell)} slots/cell), '
+          f'{elapsed_10x10} s')
+    for gen in (0, 1, 4, 8):
+        print(f'  gen {gen}:')
+        for row in frames[gen]:
+            print(f'    {row}')
+
+    # 13. Non-square 12x8 board using the same 85-slot kernel.
+    nxt_12x8, r_12x8 = runner.step_grid(12, 8, LIFE_12X8_TOAD_GLIDER, 'life-12x8-gen-1')
+    life['life-arbitrary-12x8'] = dict(
+        width=12, height=8, cells=96, slots_per_cell=len(found_cell),
+        seconds=r_12x8['seconds'],
+        before=format_grid(LIFE_12X8_TOAD_GLIDER, 12, 8),
+        after=format_grid(nxt_12x8, 12, 8))
+    print(f'PASS: life-arbitrary-12x8, non-square 12x8 board (96 cells, {len(found_cell)} '
+          f'slots/cell), {r_12x8["seconds"]} s')
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -450,7 +561,8 @@ def main():
                         default=len(external) if external else min(4, os.cpu_count() or 1))
     args = parser.parse_args()
     report = {'backend': 'mqtt-session-takeover', 'scope': SCOPE, 'suite': args.suite,
-              'limits': dict(max_slots=MAX_SLOTS, max_joint=MAX_JOINT)}
+              'limits': dict(max_slots=MAX_SLOTS, max_joint=MAX_JOINT,
+                             max_literal_loop=MAX_LITERAL_LOOP)}
     inventory = json.loads((ROOT / 'inventory.json').read_text())
     bound = {e['id'] for e in inventory['entries'] if e['status'] == 'bound'}
     begun = time.perf_counter()
@@ -480,7 +592,7 @@ def main():
         finally:
             runner.close()
 
-    # 10. Fail-closed lowering, before any packet is sent.
+    # 14. Fail-closed lowering, before any packet is sent.
     rejected = {}
     for label, program, ownership in rejected_programs():
         try:

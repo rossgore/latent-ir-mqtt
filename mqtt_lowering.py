@@ -72,6 +72,7 @@ from latent_ir.ir_interpreter import _binop, wrap
 BACKEND = 'mqtt-session-takeover'
 SCOPE = 'branch-loop-table-lowering-v3'
 MAX_STAGES = 16
+MAX_LITERAL_LOOP = 256
 MAX_SLOTS = 4096
 MAX_JOINT = 4096          # joint worker values one expression or factor may span
 MAX_STORE_VALUES = 16     # values one store from worker data may write
@@ -432,9 +433,12 @@ def _effects(program, ownership, coordinator_inputs, public, domains):
                 index = i.value & 0xFFFFFFFF
                 if index >= regions[stmt.region].size:
                     raise _Stop(ERR_OUT_OF_BOUNDS)
+                current = memory[stmt.region][index]
                 v = to_byte(evaluate(stmt.value, st))
                 if isinstance(v, Known):
-                    emit('store', (stmt.region, index), v.value, guard, stages)
+                    if not (isinstance(current, Known) and not current.coordinator
+                            and not v.coordinator and current.value == v.value):
+                        emit('store', (stmt.region, index), v.value, guard, stages)
                 else:
                     written = values(guard, v)
                     if len(written) > MAX_STORE_VALUES:
@@ -442,6 +446,9 @@ def _effects(program, ownership, coordinator_inputs, public, domains):
                             f'a stored value from worker data may take at most '
                             f'{MAX_STORE_VALUES} values')
                     for value in written:
+                        if (isinstance(current, Known) and not current.coordinator
+                                and current.value == value):
+                            continue
                         emit('store', (stmt.region, index), value,
                              restrict(guard, v, lambda x, value=value: x == value), stages)
                 cells = list(memory[stmt.region])
@@ -476,8 +483,8 @@ def _effects(program, ownership, coordinator_inputs, public, domains):
                         raise UnsupportedProgram('loop count decided by coordinator data alone')
                     if n.value < 0:
                         raise _Stop(ERR_NEGATIVE_COUNT)
-                    if n.value > MAX_STAGES:
-                        raise UnsupportedProgram('loop count above the stage limit')
+                    if n.value > MAX_LITERAL_LOOP:
+                        raise UnsupportedProgram('literal loop count above the limit')
                     return stage_known(stmt, n.value, 0, st, stages, nxt)
                 g = restrict(guard, n, lambda x: x < 0)
                 if g is not None:
