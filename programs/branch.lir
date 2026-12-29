@@ -1,0 +1,15 @@
+# Standalone BRANCH fixture. Control 1 stores 11 and then fails with 201.
+# Control 0 stores 22 and continues. Any other value is rejected with status 2.
+program "branch-conformance"
+
+input control[1]
+output out[3]
+
+branch control[0] {
+  out[0] = 11
+  fail 201
+  out[1] = 99
+} else {
+  out[0] = 22
+}
+out[2] = 77

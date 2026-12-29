@@ -1,0 +1,17 @@
+# Standalone LOOP fixture. control[0] is the count, at most 4.
+# control[1] is the index at which the loop fails with 202.
+program "loop-conformance"
+
+input control[2]
+output out[5]
+
+branch control[0] >u 4 {
+  fail 203
+}
+loop i count control[0] {
+  out[i] = i + 10
+  branch i == control[1] {
+    fail 202
+  }
+}
+out[4] = 77

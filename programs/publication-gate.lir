@@ -1,0 +1,20 @@
+# A result is published only when the completion carries the current epoch
+# and its done flag is 1. completion[0] is the epoch tag. completion[1] is the flag.
+program "publication-gate"
+
+input epoch[1]
+input completion[2]
+output published[1]
+output audit[1]
+
+branch completion[0] == epoch[0] {
+  branch completion[1] {
+    published[0] = 1
+  } else {
+    audit[0] = 2
+    fail 202
+  }
+} else {
+  audit[0] = 1
+  fail 201
+}

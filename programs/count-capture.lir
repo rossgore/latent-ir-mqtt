@@ -1,0 +1,17 @@
+# The loop count is taken once. Changing n in the body adds no iterations.
+# Inputs 0 and 1 give a negative count and status 1.
+program "count-capture"
+
+input control[1]
+output out[4]
+local n
+
+n = control[0] - 2
+branch 3 <s n {
+  fail 203
+}
+loop i count n {
+  out[i] = i + 1
+  n = n + 1
+}
+out[3] = 99

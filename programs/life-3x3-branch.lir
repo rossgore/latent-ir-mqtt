@@ -1,0 +1,45 @@
+# One Game of Life generation on a 3x3 board with a dead exterior.
+# Neighbors outside the board are marked 255 and a branch supplies 0 for them.
+program "life-generation-branch"
+
+input board[9]
+input order[9]
+# Nine neighbor positions for each cell, one cell per row.
+const stencil[81] = {
+  255, 255, 255, 255,   0,   1, 255,   3,   4,
+  255, 255, 255,   0,   1,   2,   3,   4,   5,
+  255, 255, 255,   1,   2, 255,   4,   5, 255,
+  255,   0,   1, 255,   3,   4, 255,   6,   7,
+    0,   1,   2,   3,   4,   5,   6,   7,   8,
+    1,   2, 255,   4,   5, 255,   7,   8, 255,
+  255,   3,   4, 255,   6,   7, 255, 255, 255,
+    3,   4,   5,   6,   7,   8, 255, 255, 255,
+    4,   5, 255,   7,   8, 255, 255, 255, 255,
+}
+# Next state of the center cell for each 9-bit neighborhood key.
+const rule[512] = bits
+  "0000000100010110000101110111111000010110011010000111111011101000"
+  "0001011001101000011111101110100001101000100000001110100010000000"
+  "0001011001101000011111101110100001101000100000001110100010000000"
+  "0110100010000000111010001000000010000000000000001000000000000000"
+  "0001011001101000011111101110100001101000100000001110100010000000"
+  "0110100010000000111010001000000010000000000000001000000000000000"
+  "0110100010000000111010001000000010000000000000001000000000000000"
+  "1000000000000000100000000000000000000000000000000000000000000000"
+output next[9]
+local cell, key, j, bit
+
+loop i count 9 {
+  cell = order[i]
+  key = 0
+  loop b count 9 {
+    j = stencil[(cell * 9) + b]
+    branch j == 255 {
+      bit = 0
+    } else {
+      bit = board[j]
+    }
+    key = key | (bit << b)
+  }
+  next[cell] = rule[key]
+}

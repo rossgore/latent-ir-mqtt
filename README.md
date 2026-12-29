@@ -76,6 +76,50 @@ The broker is the only place where both parties' data meet. Its client ID
 lookup decides which wills become visible. An observer then subscribes once
 and reads the retained results.
 
+## Programs as text
+
+Every witness is also written as Latent IR text in `programs/`. A `.lir`
+file holds one program. This is the standalone `LOOP` fixture, from
+`programs/loop.lir`.
+
+```
+program "loop-conformance"
+
+input control[2]
+output out[5]
+
+branch control[0] >u 4 {
+  fail 203
+}
+loop i count control[0] {
+  out[i] = i + 10
+  branch i == control[1] {
+    fail 202
+  }
+}
+out[4] = 77
+```
+
+The parser in `latent_ir/text.py` turns this text into the program object
+that the interpreter and the lowering already accept. `run_lir.py` then
+lowers it to session slots, runs it on a broker, and compares the result
+with the reference interpreter. Each input region is assigned to its owner
+on the command line.
+
+```
+python3 -m latent_ir.text run programs/loop.lir --input control=4,1
+python3 run_lir.py programs/loop.lir --worker control=4,1
+python3 run_lir.py programs/publication-gate.lir \
+    --coordinator epoch=5 --worker completion=5,1
+```
+
+The second command lowers the program to 113 slots. The first two commands
+report status 202 and output `[10, 11, 0, 0, 0]`. `run_lir.py` accepts any
+`.lir` program within the limits listed at the end of this file. The
+acceptance suite still builds its programs in Python. The unit tests check
+that each file parses to the same program. The full syntax is in
+[docs/text-syntax.md](docs/text-syntax.md).
+
 ## How LOOP works
 
 The coordinator unrolls a loop into stages, up to a bound the program
@@ -214,6 +258,9 @@ It checks that nine unsupported programs are rejected before any packet
 is sent.
 
 The unit tests in `tests/` replay the slot semantics without a broker. They
+check that every file in `programs/` parses to the program the suite runs,
+that printed programs parse back unchanged, and that malformed text is
+rejected with its line and column. For the lowering, they
 cover every count byte for `LOOP`, every tag byte for the gate, every 3x3
 board for one and two generations, the 6x6 named and random boards, all
 512 neighborhoods for the single-cell kernel, and arbitrary W x H stepping
@@ -273,10 +320,14 @@ the 12x8 board (3 s).
 | `mqtt_wire.py` | A minimal MQTT 3.1.1 client with no dependencies |
 | `broker.py` | Starts isolated brokers on loopback ports, or connects to listed ones |
 | `witnesses.py` | The publication gate, count capture, 3x3 and 6x6 Life, and the single-cell kernel |
+| `programs/` | The witnesses as Latent IR text |
+| `latent_ir/text.py` | The text parser and printer. The same file is in latent-ir-redis |
+| `run_lir.py` | Lowers one `.lir` program and runs it on a broker |
 | `inventory.json` | The frozen inventory with rejected and deferred candidates |
 | `run_acceptance.py` | The acceptance suite |
 | `Dockerfile`, `compose.yaml`, `docker/mosquitto.conf` | The harness image and the broker services |
-| `latent_ir/`, `examples/control_flow_conformance.py` | Unchanged copies from Latent IR, with hashes in `VENDORED_LATENT_IR.sha256` |
+| `latent_ir/` except `text.py`, `examples/control_flow_conformance.py` | Unchanged copies from Latent IR, with hashes in `VENDORED_LATENT_IR.sha256` |
+| `docs/text-syntax.md` | The text syntax |
 | `docs/design.md` | Where the computation resides, its cost and its limits |
 
 ## Limits
