@@ -161,8 +161,8 @@ Every effect is published before the broker sends CONNACK to the
 connection that caused it. Mosquitto handles the takeover, sends the will,
 and answers the new client in one pass through `connect__on_authorised`.
 The test process waits for each CONNACK before the next step. No sleep or
-timeout is involved. A will triggered by a dropped socket would race with
-the observer. That candidate was rejected for this reason.
+timeout is involved. A will triggered by a dropped socket gives the closing party
+no completion signal confirming publication. That candidate was rejected for this reason.
 
 ## Cost
 

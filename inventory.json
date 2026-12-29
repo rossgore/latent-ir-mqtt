@@ -43,15 +43,15 @@
   "candidates_rejected": [
     {
       "candidate": "Will on network loss without DISCONNECT",
-      "reason": "Publication races with the observer's readback. The coordinator's clean takeover gives the same effect before CONNACK."
+      "reason": "The party that drops the socket receives no completion signal confirming that the will has been published. Clean takeover gives the same effect before CONNACK, providing an explicit ordering boundary."
     },
     {
       "candidate": "Topic wildcard matching",
-      "reason": "A match only delivers to a subscriber. Turning delivery into a state change needs a client handler that acts on it."
+      "reason": "Both constructions tested require the presenting party to supply the value of the effect, which violates the rule that the presenter does not know the written value. This rejection applies to those constructions rather than to topic matching in general."
     },
     {
       "candidate": "Shared subscriptions",
-      "reason": "Delivery order across group members is not deterministic."
+      "reason": "The MQTT 5 standard leaves delivery order across group members unspecified, though Mosquitto 2.0.22 delivered in a consistent order across repeated runs. It stays rejected because no contract requires round-robin rotation."
     },
     {
       "candidate": "Will Delay Interval and message expiry (MQTT 5)",
