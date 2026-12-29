@@ -1,0 +1,29 @@
+name: acceptance
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the harness image (runs the broker-free tests)
+        run: docker compose build
+      - name: Run the acceptance suite against four unmodified brokers
+        run: |
+          mkdir -p out
+          chmod 777 out
+          docker compose up --abort-on-container-exit --exit-code-from harness
+      - name: Stop the brokers
+        if: always()
+        run: docker compose down
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: acceptance-report
+          path: out/acceptance_report.json
+          if-no-files-found: error

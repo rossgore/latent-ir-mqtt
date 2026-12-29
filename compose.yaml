@@ -7,6 +7,16 @@
 #   docker compose down
 #
 # The report is written to ./out/acceptance_report.json.
+#
+# The brokers log every connection, so their output is not shown by default.
+# To read it before `down`, run `docker compose logs broker1`.
+
+# A program holds one open connection per slot, and one program may use up to
+# 4,096 slots. Some Docker versions allow only 1,024 open files by default.
+x-files: &files
+  nofile:
+    soft: 8192
+    hard: 8192
 
 x-broker: &broker
   image: eclipse-mosquitto:2.0.22@sha256:81a6193ae693942a3231cd3ac52875b02b7e3a19da671b2fb4b55cc874c5b279
@@ -14,6 +24,8 @@ x-broker: &broker
     - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
   networks: [mqtt]
   restart: "no"
+  attach: false
+  ulimits: *files
 
 services:
   broker1: *broker
@@ -23,6 +35,7 @@ services:
 
   harness:
     build: .
+    ulimits: *files
     environment:
       MQTT_BROKERS: broker1:1883,broker2:1883,broker3:1883,broker4:1883
     volumes:

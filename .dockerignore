@@ -1,0 +1,8 @@
+.git
+.github
+.DS_Store
+__pycache__
+**/__pycache__
+**/*.pyc
+acceptance_report.json
+out

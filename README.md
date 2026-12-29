@@ -285,6 +285,11 @@ docker compose up --abort-on-container-exit --exit-code-from harness
 docker compose down
 ```
 
+The brokers log every connection, so their output is hidden and the
+terminal shows only the harness. To read a broker's log before `down`, run
+`docker compose logs broker1`. The Compose file raises the open-file limit,
+because the coordinator holds one connection per slot.
+
 The report is written to `out/acceptance_report.json`. On Linux the `out`
 folder must be writable by the harness user, uid 10001. The GitHub workflow
 in `.github/workflows/acceptance.yml` runs these steps on every push and
@@ -298,6 +303,9 @@ python3 -m unittest discover -s tests -t .
 python3 run_acceptance.py --suite all --workers 2
 ```
 
+The one-shot 6x6 program holds 1,681 connections at once. If `ulimit -n`
+prints a smaller number, run `ulimit -n 8192` in the same shell first.
+
 The suite starts its own brokers on loopback ports. `--suite core` runs
 the fixtures and the gate. `--suite life` runs Life. `--workers` sets the
 number of brokers and processes. To use running brokers, set
@@ -309,7 +317,8 @@ ASCII board frames, and rejection reasons. On a two-core machine with two
 brokers, the full suite took 299 seconds. That includes all 512 3x3 boards
 for one and two generations (21 s and 62 s), 25 6x6 boards (8 s), all 512
 kernel neighborhoods (16 s), 8 generations of the 10x10 board (25 s), and
-the 12x8 board (3 s).
+the 12x8 board (3 s). The Docker setup with four brokers took 705 seconds on
+a two-core machine.
 
 ## Files
 
