@@ -41,11 +41,14 @@ the broker closes the first connection. This is session takeover. The
 broker then publishes the first client's Last Will before it answers the
 new connection.
 
-There is one exception, and the MQTT 3.1.1 standard does not settle it. If
+There is one exception, and it departs from the MQTT 3.1.1 standard. If
 both the old and the new session are persistent, Mosquitto 2.0.22 discards
-the will without publishing it. That choice is specific to this broker. The
-backend uses it for not-equal tests, and the acceptance suite shows that
-the results break when it is removed. The Life witnesses do not use it.
+the will without publishing it. Read directly, the standard requires the
+broker to publish it, because only a `DISCONNECT` packet may delete a will.
+Mosquitto's own test expects the discard, so the choice is deliberate. It is
+specific to this broker. The backend uses it for not-equal tests, and the
+acceptance suite shows that the results break when it is removed. The Life
+witnesses do not use it.
 
 So a held session is a comparator with a stored effect. Its will fires if
 and only if another client presents the same ID. A retained will is a

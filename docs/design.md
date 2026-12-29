@@ -98,11 +98,14 @@ These slots fire after all positive slots. The lowering only uses one when
 every later effect that could fire for the same input is also a not-equal
 slot. That keeps the order of visible effects equal to program order.
 
-The MQTT 3.1.1 standard does not settle whether a persistent takeover
-publishes the old will. Mosquitto's choice is in `src/handle_connect.c`,
-lines 193 to 203. The acceptance suite shows that the results depend on it,
-and that a positive-only realization gives the same results. For the
-publication gate that realization needs 27 slots in place of 13.
+Read directly, the MQTT 3.1.1 standard requires a persistent takeover to
+publish the old will. Rule MQTT-3.1.2-8 allows one exception, a `DISCONNECT`
+packet, and a takeover is not one. Mosquitto departs from the standard here.
+The code is in `src/handle_connect.c`, lines 193 to 203, and the project's
+own test, `test/broker/07-will-takeover.py`, expects the discard. The
+acceptance suite shows that the results depend on it, and that a
+positive-only realization gives the same results. For the publication gate
+that realization needs 27 slots in place of 13.
 
 ## Game of Life
 

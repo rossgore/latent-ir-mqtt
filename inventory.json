@@ -26,7 +26,7 @@
       "status": "bound",
       "operation": "SUPPRESS_ON_EQUAL",
       "behavior": "When both the old and new MQTT 3.1.1 sessions are persistent, a takeover discards the old Last Will without publishing it.",
-      "evidence": "Mosquitto src/handle_connect.c lines 193 to 203 skip context__send_will and call will__clear. The MQTT 3.1.1 text does not settle this case, so the entry is specific to this broker version.",
+      "evidence": "Mosquitto src/handle_connect.c lines 193 to 203 skip context__send_will and call will__clear. Read directly, MQTT 3.1.1 rule MQTT-3.1.2-8 requires publication here, because only a DISCONNECT packet may delete the will. Mosquitto departs from the standard on purpose, and test/broker/07-will-takeover.py expects the discard. The entry is specific to this broker version.",
       "documentation": "https://github.com/eclipse-mosquitto/mosquitto/blob/v2.0.22/src/handle_connect.c",
       "implementation_specific": true
     },
